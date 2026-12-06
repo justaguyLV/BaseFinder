@@ -69,4 +69,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" out/*.jar \
             --title "BaseFinder $GITHUB_REF_NAME" \
-            --notes "Fabric client mod. One jar per Minecraft version (1.20.1 and 1.21.11). Needs Fabric Loader + Fabric API. Commands: /basefinder status | list | nearest | copy | threshold | radius | volume | players | hud | friend | clear"
+            --notes "Fabric client mod. One jar per Minecraft version (1.20.1 and 1.21.11). Needs Fabric Loader + Fabric API. Commands: /basefinder status | map | top | list | nearest | copy | threshold | radius | volume | players | hud | friend | clear"

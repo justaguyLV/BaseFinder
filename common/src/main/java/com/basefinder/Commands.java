@@ -62,6 +62,26 @@ final class Commands {
                 }
                 return 1;
             }))
+            .then(ClientCommandManager.literal("map").executes(c -> {
+                say("signal map (chunks around you, north = up) \u00a77\u00b7 none \u00a7a\u25a0 weak \u00a7e\u25a0 some \u00a76\u25a0 strong \u00a7c\u25a0 base");
+                for (String line : Scanner.heatMap()) Alerts.chat(line);
+                return 1;
+            }))
+            .then(ClientCommandManager.literal("top").executes(c -> {
+                if (Store.bases.isEmpty()) {
+                    say("no bases found yet on this server");
+                    return 1;
+                }
+                java.util.List<Store.Base> sorted = new java.util.ArrayList<>(Store.bases);
+                sorted.sort((a, b) -> b.score - a.score);
+                for (int i = 0; i < Math.min(10, sorted.size()); i++) {
+                    Store.Base b = sorted.get(i);
+                    Alerts.chat("\u00a77#" + (i + 1) + " \u00a7e" + b.x + ", " + b.y + ", " + b.z
+                        + " \u00a77(" + b.dim + ", score " + b.score + ", " + Alerts.label(Store.level(b.score))
+                        + "\u00a77)");
+                }
+                return 1;
+            }))
             .then(ClientCommandManager.literal("nearest").executes(c -> {
                 Minecraft mc = Minecraft.getInstance();
                 if (mc.player == null || mc.level == null) return 0;
