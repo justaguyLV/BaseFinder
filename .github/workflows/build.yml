@@ -36,6 +36,21 @@ jobs:
             msg=$(grep -E "error:|symbol:|location:|What went wrong|Could not|^> " "$f" | head -c 3500 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
             if [ -n "$msg" ]; then echo "::error title=$f::$msg"; fi
           done
+      - name: Publish build logs to buildlog branch
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p /tmp/bl
+          for f in build-*.log; do
+            [ -f "$f" ] && { grep -n -E "error:|warning: \\[|symbol:|location:|What went wrong|Could not|FAILED|BUILD" "$f" | head -c 20000 > "/tmp/bl/$f.errors.txt"; tail -n 150 "$f" > "/tmp/bl/$f.tail.txt"; }
+          done
+          echo "$GITHUB_SHA" > /tmp/bl/sha.txt
+          cd /tmp/bl
+          git init -q
+          git checkout -q -b buildlog
+          git add -A
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -q -m "build logs for $GITHUB_SHA"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" buildlog
       - name: Collect jars
         run: |
           mkdir out
