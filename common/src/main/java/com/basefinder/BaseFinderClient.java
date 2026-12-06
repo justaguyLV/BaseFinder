@@ -1,106 +1,51 @@
 package com.basefinder;
 
-import com.mojang.brigadier.arguments.IntegerArgumentType;
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.time.LocalDateTime;
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.client.resources.sounds.SimpleSoundInstance;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.network.chat.Component;
-import net.minecraft.sounds.SoundEvent;
-import net.minecraft.sounds.SoundEvents;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.chunk.LevelChunk;
 
 /**
- * BaseFinder: scans the chunks the server sends you, scores clusters of
- * player-made block entities (chests, shulkers, furnaces, beds...) and alerts
- * you with a sound + coordinates when a cluster looks like a real base.
+ * BaseFinder: scans the chunks the server sends you, scores clusters of player-made things and
+ * alerts you (sound + coordinates + direction arrow) when a cluster looks like a real base.
  */
 public class BaseFinderClient implements ClientModInitializer {
-    private static final int RADIUS = 16;          // chunks around you to scan
-    private static final int SCAN_EVERY_TICKS = 40; // every 2 seconds
-    private static final int MIN_BASE_DISTANCE = 64; // don't re-report the same base
+    private static final int SCAN_EVERY = 40; // ticks (2 seconds)
+    private static final int KNOWN_DIST = 64; // blocks: same base if closer than this
 
-    private static boolean enabled = true;
-    private static boolean playerAlerts = true;
-    private static int threshold = 8;
-
-    private static final List<Base> bases = new ArrayList<>();
-    private static final Map<UUID, Long> playerSeen = new HashMap<>();
+    private final Map<UUID, Long> seen = new HashMap<>();
     private int tick = 0;
-
-    record Base(String dim, int x, int y, int z, int score) {}
-
-    record Cand(long key, double score, double x, double y, double z) {}
 
     @Override
     public void onInitializeClient() {
+        Config.load();
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
-            dispatcher.register(ClientCommandManager.literal("basefinder")
-                .then(ClientCommandManager.literal("toggle").executes(c -> {
-                    enabled = !enabled;
-                    chat("\u00a7a[BaseFinder] \u00a7f" + (enabled ? "ON" : "OFF"));
-                    return 1;
-                }))
-                .then(ClientCommandManager.literal("players").executes(c -> {
-                    playerAlerts = !playerAlerts;
-                    chat("\u00a7a[BaseFinder] \u00a7fplayer alerts " + (playerAlerts ? "ON" : "OFF"));
-                    return 1;
-                }))
-                .then(ClientCommandManager.literal("list").executes(c -> {
-                    if (bases.isEmpty()) {
-                        chat("\u00a7a[BaseFinder] \u00a7fno bases found yet");
-                    }
-                    int from = Math.max(0, bases.size() - 10);
-                    for (int i = from; i < bases.size(); i++) {
-                        Base b = bases.get(i);
-                        chat("\u00a77#" + (i + 1) + " \u00a7e" + b.x() + ", " + b.y() + ", " + b.z()
-                            + " \u00a77(" + b.dim() + ", score " + b.score() + ")");
-                    }
-                    return 1;
-                }))
-                .then(ClientCommandManager.literal("clear").executes(c -> {
-                    bases.clear();
-                    chat("\u00a7a[BaseFinder] \u00a7flist cleared");
-                    return 1;
-                }))
-                .then(ClientCommandManager.literal("threshold")
-                    .then(ClientCommandManager.argument("n", IntegerArgumentType.integer(1, 200))
-                        .executes(c -> {
-                            threshold = IntegerArgumentType.getInteger(c, "n");
-                            chat("\u00a7a[BaseFinder] \u00a7fthreshold = " + threshold);
-                            return 1;
-                        })))
-            ));
+        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
+            ServerData sd = client.getCurrentServer();
+            Store.switchServer(sd != null ? sd.ip : "singleplayer");
+            Scanner.reset();
+            seen.clear();
+        });
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> Commands.register(dispatcher));
     }
 
     private void onTick(Minecraft mc) {
-        if (!enabled || mc.player == null || mc.level == null) return;
-        if (++tick % SCAN_EVERY_TICKS != 0) return;
+        if (mc.player == null || mc.level == null) return;
+        Alerts.tick(mc);
+        if (!Config.enabled) return;
+        tick++;
         try {
-            scan(mc);
+            if (tick % SCAN_EVERY == 0) scan(mc);
+            if (Config.hud && tick % 20 == 0) hud(mc);
         } catch (Throwable t) {
             t.printStackTrace(); // never crash the game because of the scanner
         }
@@ -108,191 +53,80 @@ public class BaseFinderClient implements ClientModInitializer {
 
     private void scan(Minecraft mc) {
         ClientLevel level = mc.level;
-        BlockPos pp = mc.player.blockPosition();
-        int pcx = pp.getX() >> 4;
-        int pcz = pp.getZ() >> 4;
+        String dim = Scanner.dimName(level);
 
-        Map<Long, double[]> data = new HashMap<>();
-        Set<Long> natural = new HashSet<>();
-
-        for (int dx = -RADIUS; dx <= RADIUS; dx++) {
-            for (int dz = -RADIUS; dz <= RADIUS; dz++) {
-                int cx = pcx + dx;
-                int cz = pcz + dz;
-                if (!level.hasChunk(cx, cz)) continue;
-                LevelChunk chunk = level.getChunk(cx, cz);
-                long ck = pack(cx, cz);
-                for (BlockEntity be : new ArrayList<>(chunk.getBlockEntities().values())) {
-                    var key = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType());
-                    if (key == null) continue;
-                    String p = key.getPath();
-                    if (isNatural(p)) {
-                        natural.add(ck);
-                        continue;
-                    }
-                    double w = weight(p);
-                    if (w <= 0) continue;
-                    BlockPos bp = be.getBlockPos();
-                    double[] d = data.computeIfAbsent(ck, k -> new double[4]);
-                    d[0] += w;
-                    d[1] += bp.getX() * w;
-                    d[2] += bp.getY() * w;
-                    d[3] += bp.getZ() * w;
+        for (Scanner.Cand c : Scanner.scan(mc)) {
+            Store.Base known = null;
+            for (Store.Base b : Store.bases) {
+                if (!b.dim.equals(dim)) continue;
+                long dx = b.x - c.x();
+                long dz = b.z - c.z();
+                if (dx * dx + dz * dz < (long) KNOWN_DIST * KNOWN_DIST) {
+                    known = b;
+                    break;
                 }
+            }
+            int newScore = (int) Math.round(c.score());
+            if (known == null) {
+                Store.Base b = new Store.Base(dim, c.x(), c.y(), c.z(), newScore);
+                Store.add(b);
+                Alerts.base(mc, b, c.summary(), false, dim);
+            } else if (newScore > known.score) {
+                int oldLevel = Store.level(known.score);
+                known.score = newScore;
+                Store.save();
+                if (Store.level(newScore) > oldLevel) Alerts.base(mc, known, c.summary(), true, dim);
             }
         }
 
-        // Score each chunk together with its 8 neighbours.
-        List<Cand> cands = new ArrayList<>();
-        for (long k : data.keySet()) {
-            int cx = unpackX(k);
-            int cz = unpackZ(k);
-            double s = 0, sx = 0, sy = 0, sz = 0;
-            for (int a = -1; a <= 1; a++) {
-                for (int b = -1; b <= 1; b++) {
-                    double[] d = data.get(pack(cx + a, cz + b));
-                    if (d == null) continue;
-                    s += d[0];
-                    sx += d[1];
-                    sy += d[2];
-                    sz += d[3];
-                }
+        if (!Config.players) return;
+        long now = System.currentTimeMillis();
+        for (Player p : level.players()) {
+            if (p == mc.player) continue;
+            String name = p.getName().getString();
+            if (Config.friends.contains(name.toLowerCase(java.util.Locale.ROOT))) continue;
+            UUID id = p.getUUID();
+            Long last = seen.get(id);
+            if (last == null || now - last > 60_000L) {
+                Alerts.player(mc, name, p.getX(), p.getY(), p.getZ(), Store.nearest(dim, p.getX(), p.getZ(), 80));
             }
-            if (s >= threshold) cands.add(new Cand(k, s, sx / s, sy / s, sz / s));
-        }
-        cands.sort((a, b) -> Double.compare(b.score(), a.score()));
-
-        String dim = dimName(level);
-        for (Cand c : cands) {
-            if (nearNatural(natural, unpackX(c.key()), unpackZ(c.key()))) continue; // village / spawner / vault nearby
-            int bx = (int) Math.round(c.x());
-            int by = (int) Math.round(c.y());
-            int bz = (int) Math.round(c.z());
-            boolean known = false;
-            for (Base old : bases) {
-                if (old.dim().equals(dim)) {
-                    long ddx = old.x() - bx;
-                    long ddz = old.z() - bz;
-                    if (ddx * ddx + ddz * ddz < (long) MIN_BASE_DISTANCE * MIN_BASE_DISTANCE) {
-                        known = true;
-                        break;
-                    }
-                }
-            }
-            if (known) continue;
-            Base b = new Base(dim, bx, by, bz, (int) Math.round(c.score()));
-            bases.add(b);
-            save(b);
-            double dx = bx - mc.player.getX();
-            double dz = bz - mc.player.getZ();
-            int dist = (int) Math.sqrt(dx * dx + dz * dz);
-            chat("\u00a7a[BaseFinder] \u00a7fBase likely at \u00a7e" + bx + ", " + by + ", " + bz
-                + " \u00a77(" + dim + ", score " + b.score() + ", " + dist + " blocks away)");
-            play(mc, SoundEvents.BELL_BLOCK, 1.0f);
-            play(mc, SoundEvents.EXPERIENCE_ORB_PICKUP, 1.3f);
-        }
-
-        if (playerAlerts) {
-            long now = System.currentTimeMillis();
-            for (Player p : level.players()) {
-                if (p == mc.player) continue;
-                UUID id = p.getUUID();
-                Long last = playerSeen.get(id);
-                if (last == null || now - last > 60_000L) {
-                    chat("\u00a7c[BaseFinder] \u00a7fPlayer nearby: \u00a7e" + p.getName().getString()
-                        + " \u00a77at " + (int) p.getX() + ", " + (int) p.getY() + ", " + (int) p.getZ());
-                    play(mc, SoundEvents.ENDERMAN_TELEPORT, 0.8f);
-                }
-                playerSeen.put(id, now);
-            }
+            seen.put(id, now);
         }
     }
 
-    // Player-made block entities and how much each one says "someone lives here".
-    private static double weight(String p) {
-        switch (p) {
-            case "chest":
-            case "trapped_chest":
-            case "barrel":
-            case "furnace":
-            case "blast_furnace":
-            case "smoker":
-            case "hopper":
-            case "dispenser":
-            case "dropper":
-            case "brewing_stand":
-            case "bed":
-            case "enchanting_table":
-                return 1.0;
-            case "ender_chest":
-                return 2.0;
-            case "shulker_box":
-                return 3.0;
-            case "beacon":
-                return 6.0;
-            case "sign":
-            case "hanging_sign":
-            case "chiseled_bookshelf":
-            case "decorated_pot":
-            case "crafter":
-            case "lectern":
-            case "jukebox":
-                return 0.5;
+    /** Shows the nearest known base in the action bar with an arrow relative to where you look. */
+    private void hud(Minecraft mc) {
+        Store.Base b = Store.nearest(Scanner.dimName(mc.level), mc.player.getX(), mc.player.getZ(), Double.MAX_VALUE);
+        if (b == null) return;
+        double dx = b.x + 0.5 - mc.player.getX();
+        double dz = b.z + 0.5 - mc.player.getZ();
+        int dist = (int) Math.sqrt(dx * dx + dz * dz);
+        float target = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float rel = Mth.wrapDegrees(target - mc.player.getYRot());
+        String text = "\u00a7aBaseFinder \u00a7f" + arrow(rel) + " " + dist + "m \u00a7e" + b.x + " " + b.y + " "
+            + b.z + " \u00a77" + Alerts.label(Store.level(b.score));
+        mc.player.displayClientMessage(Component.literal(text), true);
+    }
+
+    private static String arrow(float rel) {
+        int i = Math.round(rel / 45f);
+        switch (i) {
+            case 0:
+                return "\u2191";
+            case 1:
+                return "\u2197";
+            case 2:
+                return "\u2192";
+            case 3:
+                return "\u2198";
+            case -1:
+                return "\u2196";
+            case -2:
+                return "\u2190";
+            case -3:
+                return "\u2199";
             default:
-                return 0.0;
-        }
-    }
-
-    // Block entities that mark naturally generated places (villages, dungeons, trial chambers).
-    private static boolean isNatural(String p) {
-        return p.contains("spawner") || p.equals("vault") || p.equals("bell");
-    }
-
-    private static boolean nearNatural(Set<Long> natural, int cx, int cz) {
-        for (int a = -2; a <= 2; a++) {
-            for (int b = -2; b <= 2; b++) {
-                if (natural.contains(pack(cx + a, cz + b))) return true;
-            }
-        }
-        return false;
-    }
-
-    private static String dimName(Level l) {
-        if (l.dimension().equals(Level.NETHER)) return "Nether";
-        if (l.dimension().equals(Level.END)) return "End";
-        return "Overworld";
-    }
-
-    private static long pack(int x, int z) {
-        return ((long) x << 32) | (z & 0xFFFFFFFFL);
-    }
-
-    private static int unpackX(long k) {
-        return (int) (k >> 32);
-    }
-
-    private static int unpackZ(long k) {
-        return (int) k;
-    }
-
-    private static void chat(String msg) {
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.player != null) mc.player.displayClientMessage(Component.literal(msg), false);
-    }
-
-    private static void play(Minecraft mc, SoundEvent sound, float pitch) {
-        mc.getSoundManager().play(SimpleSoundInstance.forUI(sound, pitch, 1.0f));
-    }
-
-    private static void save(Base b) {
-        try {
-            Path dir = FabricLoader.getInstance().getConfigDir().resolve("basefinder");
-            Files.createDirectories(dir);
-            String line = LocalDateTime.now() + " " + b.dim() + " " + b.x() + " " + b.y() + " " + b.z()
-                + " score=" + b.score() + System.lineSeparator();
-            Files.writeString(dir.resolve("bases.txt"), line, StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        } catch (IOException ignored) {
+                return "\u2193";
         }
     }
 }

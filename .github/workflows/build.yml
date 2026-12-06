@@ -22,9 +22,20 @@ jobs:
         with:
           gradle-version: 9.3.0
       - name: Build 1.20.1
-        run: gradle -p mc-1.20.1 build --no-daemon --stacktrace
+        shell: bash
+        run: gradle -p mc-1.20.1 build --no-daemon --stacktrace 2>&1 | tee build-1.20.1.log
       - name: Build 1.21.11
-        run: gradle -p mc-1.21.11 build --no-daemon --stacktrace
+        if: success() || failure()
+        shell: bash
+        run: gradle -p mc-1.21.11 build --no-daemon --stacktrace 2>&1 | tee build-1.21.11.log
+      - name: Report compile errors
+        if: failure()
+        shell: bash
+        run: |
+          for f in build-*.log; do
+            msg=$(grep -E "error:|symbol:|location:|What went wrong|Could not|^> " "$f" | head -c 3500 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            if [ -n "$msg" ]; then echo "::error title=$f::$msg"; fi
+          done
       - name: Collect jars
         run: |
           mkdir out
@@ -43,4 +54,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" out/*.jar \
             --title "BaseFinder $GITHUB_REF_NAME" \
-            --notes "Fabric client mod. One jar per Minecraft version (1.20.1 and 1.21.11). Needs Fabric Loader + Fabric API."
+            --notes "Fabric client mod. One jar per Minecraft version (1.20.1 and 1.21.11). Needs Fabric Loader + Fabric API. Commands: /basefinder status | list | nearest | copy | threshold | radius | volume | players | hud | friend | clear"

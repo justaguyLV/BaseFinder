@@ -3,7 +3,7 @@
   "id": "basefinder",
   "version": "${version}",
   "name": "BaseFinder",
-  "description": "Detects player bases (storage clusters) around you and alerts with a sound and coordinates.",
+  "description": "Detects player bases around you (storage, entities, builds) and alerts with sound, coordinates and a direction arrow.",
   "authors": ["justaguyLV"],
   "environment": "client",
   "entrypoints": { "client": ["com.basefinder.BaseFinderClient"] },
