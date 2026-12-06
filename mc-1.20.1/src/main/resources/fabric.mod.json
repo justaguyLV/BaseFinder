@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "basefinder",
+  "version": "${version}",
+  "name": "BaseFinder",
+  "description": "Detects player bases (storage clusters) around you and alerts with a sound and coordinates.",
+  "authors": ["justaguyLV"],
+  "environment": "client",
+  "entrypoints": { "client": ["com.basefinder.BaseFinderClient"] },
+  "depends": {
+    "fabricloader": ">=0.16.14",
+    "minecraft": "1.20.1",
+    "java": ">=17",
+    "fabric-api": "*"
+  }
+}
